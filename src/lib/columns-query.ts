@@ -39,6 +39,19 @@ export async function getColumnsPage(env: any, page: number): Promise<{ rows: Co
   return { rows: res?.results ?? [], totalPages };
 }
 
+/**
+ * Cualquier estado, para la vista previa de /admin.
+ *
+ * Las investigaciones tenían esto desde el principio y las columnas no, así que una columna
+ * pendiente solo se podía juzgar por el HTML crudo del admin -- sin gráficas, sin fuentes, sin
+ * FAQs, sin ver cómo queda en realidad. Revisar antes de aprobar es justo el punto del estado
+ * pending_approval.
+ */
+export async function getColumnBySlugAnyStatus(env: any, slug: string): Promise<ColumnRow | null> {
+  const row = await env.DB.prepare("SELECT * FROM columns WHERE slug = ?").bind(slug).first<ColumnRow>();
+  return row ?? null;
+}
+
 export async function getColumnBySlug(env: any, slug: string): Promise<ColumnRow | null> {
   const row = await env.DB.prepare("SELECT * FROM columns WHERE slug = ? AND status = 'published'").bind(slug).first<ColumnRow>();
   return row ?? null;

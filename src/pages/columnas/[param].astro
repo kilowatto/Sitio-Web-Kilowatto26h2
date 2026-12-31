@@ -10,9 +10,10 @@ import ScrollBarChart from "../../components/ScrollBarChart.astro";
 import ColumnShare from "../../components/ColumnShare.astro";
 import CommentSection from "../../components/CommentSection.astro";
 import AudioPlayer from "../../components/AudioPlayer.astro";
-import { getColumnsPage, getColumnBySlug, incrementColumnView, displayViewCount, excerptFrom, type ColumnRow } from "../../lib/columns-query";
+import { getColumnsPage, getColumnBySlug, incrementColumnView, displayViewCount, excerptFrom, type ColumnRow, getColumnBySlugAnyStatus } from "../../lib/columns-query";
 import { renderColumnBody } from "../../lib/column-layout";
 import ChartCard from "../../components/charts/ChartCard.astro";
+import { buildChartDatasetJsonLd } from "../../lib/investigacion-dataset-schema";
 import { getAudioAsset, audioObjectJsonLd } from "../../lib/media-query";
 import { env } from "cloudflare:workers";
 
@@ -43,9 +44,15 @@ if (isNumeric) {
     return Astro.rewrite("/404");
   }
 } else {
+  // Vista previa de /admin: un token válido deja ver una columna pendiente tal como se vería
+  // publicada, antes de aprobarla. Nunca cuenta como lectura real.
+  const previewToken = Astro.url.searchParams.get("token");
+  const isPreview =
+    !!previewToken && env?.ADMIN_TOKEN && (previewToken === env.ADMIN_TOKEN || previewToken === env.SCRATCH_TOKEN);
+
   if (env?.DB) {
-    column = await getColumnBySlug(env, raw);
-    if (column) await incrementColumnView(env, column.id);
+    column = isPreview ? await getColumnBySlugAnyStatus(env, raw) : await getColumnBySlug(env, raw);
+    if (column && !isPreview) await incrementColumnView(env, column.id);
   }
   if (!column) {
     Astro.response.status = 404;
@@ -60,6 +67,80 @@ const audioLd = column && audio ? audioObjectJsonLd(audio, {
   datePublished: column.published_at,
   transcriptUrl: `https://kilowatto.com/columnas/${column.slug}/transcripcion.txt`,
 }) : null;
+
+// Fuentes y FAQs de la columna (migración 0081). Hasta hoy esto solo existía en
+// investigaciones, así que una columna publicaba Article y nada más -- sin FAQPage, que es
+// justo lo que permite a un motor de respuestas citarla, y sin lista de fuentes con semáforo.
+const columnSources = column
+  ? await env.DB.prepare(
+      `SELECT label, url, confidence, short_link_id FROM column_sources WHERE column_id = ? ORDER BY position`
+    )
+      .bind(column.id)
+      .all<any>()
+      .then((r: any) => r?.results ?? [])
+      .catch(() => [])
+  : [];
+
+const columnFaqs = column
+  ? await env.DB.prepare(
+      `SELECT question, answer_html FROM column_faqs WHERE column_id = ? ORDER BY position`
+    )
+      .bind(column.id)
+      .all<any>()
+      .then((r: any) => r?.results ?? [])
+      .catch(() => [])
+  : [];
+
+// Las ligas cortas de las fuentes, para que un clic a una fuente se mida igual que en
+// investigaciones.
+const sourceSlugs = new Map<number, string>();
+if (columnSources.some((s: any) => s.short_link_id)) {
+  const ids = columnSources.map((s: any) => s.short_link_id).filter(Boolean);
+  const rows = await env.DB.prepare(
+    `SELECT id, slug FROM short_links WHERE id IN (${ids.map(() => "?").join(",")})`
+  )
+    .bind(...ids)
+    .all<any>()
+    .catch(() => ({ results: [] }) as any);
+  for (const r of rows?.results ?? []) sourceSlugs.set(r.id, r.slug);
+}
+
+// FAQPage: la pieza de GEO. Es lo que hace que una AI Overview pueda citar la columna
+// respondiendo la pregunta que alguien escribió. Visible en la página además de en el schema --
+// un motor confía más en datos estructurados que coinciden con lo que el lector ve.
+const faqJsonLd =
+  columnFaqs.length > 0
+    ? {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        mainEntity: columnFaqs.map((f: any) => ({
+          "@type": "Question",
+          name: f.question,
+          acceptedAnswer: { "@type": "Answer", text: String(f.answer_html).replace(/<[^>]+>/g, "") },
+        })),
+      }
+    : null;
+
+const columnChart = column
+  ? await env.DB.prepare(
+      `SELECT chart_key, chart_type, title, description, data_json, source_note
+         FROM column_charts WHERE column_id = ? ORDER BY position ASC LIMIT 1`
+    )
+      .bind(column.id)
+      .first<any>()
+      .catch(() => null)
+  : null;
+
+// Dataset por gráfica: hace que los números de la columna sean citables y reusables, no solo
+// una imagen. Mismo tratamiento que ya tenían las investigaciones.
+const columnDatasetJsonLd = column && columnChart
+  ? buildChartDatasetJsonLd(
+      [{ chartKey: columnChart.chart_key, title: columnChart.title, description: columnChart.description, data: JSON.parse(columnChart.data_json) }],
+      `https://kilowatto.com/columnas/${column.slug}`,
+      column.title,
+      "es-MX"
+    )
+  : [];
 
 const articleJsonLd = column
   ? {
@@ -78,16 +159,6 @@ const articleJsonLd = column
 
 // Las columnas con datos estructurados (column_charts, migración 0079) dibujan su gráfica de
 // verdad en vez del PNG de la infografía: mismo dato, pero con SVG y tabla accesible debajo.
-const columnChart = column
-  ? await env.DB.prepare(
-      `SELECT chart_key, chart_type, title, description, data_json, source_note
-         FROM column_charts WHERE column_id = ? ORDER BY position ASC LIMIT 1`
-    )
-      .bind(column.id)
-      .first<any>()
-      .catch(() => null)
-  : null;
-
 const CHART_MARKER = "<!--column-chart-->";
 const bodyWithImages = column
   ? renderColumnBody(column.body_html, {
@@ -114,6 +185,10 @@ const [bodyBeforeChart, bodyAfterChart] = bodyWithImages.includes(CHART_MARKER)
       image={column.og_r2_key ? `/media/${column.og_r2_key}` : column.cover_r2_key ? `/media/${column.cover_r2_key}` : undefined}
     >
       <script type="application/ld+json" set:html={JSON.stringify(articleJsonLd)} />
+      {faqJsonLd && <script type="application/ld+json" set:html={JSON.stringify(faqJsonLd)} />}
+      {columnDatasetJsonLd.map((ds) => (
+        <script type="application/ld+json" set:html={JSON.stringify(ds)} />
+      ))}
 
       {column.cover_r2_key ? (
         <div class="column-hero">
@@ -182,6 +257,38 @@ const [bodyBeforeChart, bodyAfterChart] = bodyWithImages.includes(CHART_MARKER)
             )}
             <Fragment set:html={bodyAfterChart} />
           </div>
+          {columnSources.length > 0 && (
+            <section class="column-sources">
+              <h2>Fuentes</h2>
+              <ol>
+                {columnSources.map((s: any) => (
+                  <li>
+                    <span class={`flag-dot flag-dot--${s.confidence}`} aria-hidden="true"></span>{" "}
+                    <a
+                      href={s.short_link_id && sourceSlugs.get(s.short_link_id) ? `https://kilowatto.com/r/${sourceSlugs.get(s.short_link_id)}` : s.url}
+                      target="_blank"
+                      rel="noopener"
+                    >
+                      {s.label}
+                    </a>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+
+          {columnFaqs.length > 0 && (
+            <section class="column-faq">
+              <h2>Preguntas frecuentes</h2>
+              {columnFaqs.map((f: any) => (
+                <details class="column-faq__item">
+                  <summary>{f.question}</summary>
+                  <Fragment set:html={f.answer_html} />
+                </details>
+              ))}
+            </section>
+          )}
+
           <ColumnShare url={`https://kilowatto.com/columnas/${column.slug}`} title={column.title} subtitle={column.subtitle} />
           <CommentSection columnId={column.id} />
         </div>
@@ -206,6 +313,27 @@ const [bodyBeforeChart, bodyAfterChart] = bodyWithImages.includes(CHART_MARKER)
 }
 
 <style>
+  .column-sources { margin: 2.5rem 0 0; }
+  .column-sources h2, .column-faq h2 { font-size: 1.1rem; margin-bottom: 0.8rem; }
+  .column-sources ol { padding-left: 1.2rem; font-size: 0.85rem; line-height: 1.7; }
+  .column-sources li { margin-bottom: 0.35rem; }
+  .flag-dot {
+    display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 50%;
+    vertical-align: middle;
+  }
+  .flag-dot--green { background: #2e7d32; }
+  .flag-dot--yellow { background: #e0a800; }
+  .flag-dot--red { background: #c62828; }
+  .column-faq { margin: 2.5rem 0 0; }
+  .column-faq__item {
+    border-top: 1px solid var(--line, rgba(20,20,20,0.14));
+    padding: 0.7rem 0;
+  }
+  .column-faq__item summary {
+    cursor: pointer; font-weight: 600; font-size: 0.95rem; line-height: 1.4;
+  }
+  .column-faq__item[open] summary { margin-bottom: 0.5rem; }
+  .column-faq__item p { font-size: 0.9rem; line-height: 1.6; margin: 0.4rem 0; }
   .column-article {
     max-width: 42rem;
     font-size: 1.05rem;
