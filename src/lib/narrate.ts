@@ -45,24 +45,32 @@ export async function runNarrate(
   };
 
   try {
+    // Idempotency check BEFORE building the script, and on existence rather than on a hash of
+    // the adapted script.
+    //
+    // The original version hashed the script and compared -- which never matched, because the
+    // script is produced by an LLM and is not deterministic. Every re-run therefore re-billed
+    // the whole article while believing it was skipping. That is a quiet way to burn a month's
+    // character budget, and it also meant an interrupted backfill could not safely be resumed.
+    //
+    // Checking existence first has a second benefit: it skips the LLM adaptation too, not just
+    // the synthesis.
+    if (!force) {
+      const existing = await env.DB.prepare(
+        `SELECT r2_key, status FROM media_assets
+         WHERE entity_type = ? AND entity_id = ? AND locale = ? AND kind = 'audio_narration'`
+      )
+        .bind(entityType, entityId, locale)
+        .first<{ r2_key: string | null; status: string }>();
+      if (existing?.status === "ready" && existing.r2_key) {
+        return { ok: true, skipped: "ya narrado", audioKey: existing.r2_key };
+      }
+    }
+
     const { script, warnings } = await buildAudioScript(entityType, entityId, locale);
     if (!script.trim()) return { ok: false, error: "script vacío" };
 
     const hash = await scriptHash(script);
-
-    // Idempotency: if this exact script was already narrated, don't pay for it twice. This is
-    // what makes the pipeline safe to re-run on every publish and safe to retry on failure.
-    if (!force) {
-      const existing = await env.DB.prepare(
-        `SELECT r2_key, source_hash, status FROM media_assets
-         WHERE entity_type = ? AND entity_id = ? AND locale = ? AND kind = 'audio_narration'`
-      )
-        .bind(entityType, entityId, locale)
-        .first<{ r2_key: string | null; source_hash: string | null; status: string }>();
-      if (existing?.status === "ready" && existing.source_hash === hash && existing.r2_key) {
-        return { ok: true, skipped: "sin cambios en el guion", audioKey: existing.r2_key };
-      }
-    }
 
     await upsert({ status: "generating", script_text: script, source_hash: hash, error: null });
 

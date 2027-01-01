@@ -1,4 +1,5 @@
 import type { APIRoute } from "astro";
+import { runGenerateColumnImages } from "./generate-images";
 import { env } from "cloudflare:workers";
 import { runGenerateColumnPosts } from "./generate-posts";
 import { recordFeedback } from "../../../../lib/brand-learning";
@@ -60,6 +61,18 @@ export const POST: APIRoute = async ({ params, request }) => {
 
   // Best-effort: Larry (the site's chatbot) never learned about newly-published content
   // automatically anywhere on the site until 2026-08-21 -- someone had to remember to hit
+  // Las imágenes, aquí mismo. Antes no se generaban en ningún momento del flujo de columnas:
+  // generate-images.ts existía pero nadie lo llamaba, así que una columna aprobada se publicaba
+  // sin portada y la tarjeta para redes salía vacía. Best-effort: una falla de imagen no puede
+  // tumbar la publicación.
+  let imagesError: string | null = null;
+  try {
+    const r = await runGenerateColumnImages(Number(id));
+    if ("error" in r) imagesError = r.error;
+  } catch (err: any) {
+    imagesError = err?.message ?? "error generando imágenes";
+  }
+
   // /api/reindex by hand. Fixed sitewide (this also covers investigaciones, see their
   // approve.ts).
   let reindexed = 0;
@@ -105,7 +118,7 @@ export const POST: APIRoute = async ({ params, request }) => {
     translation = `falló al lanzar: ${err?.message ?? "error desconocido"}`;
   }
 
-  return new Response(JSON.stringify({ ok: true, linkedin: carousel, reindexed, reindexError, translation, posts }), {
+  return new Response(JSON.stringify({ ok: true, imagesError, linkedin: carousel, reindexed, reindexError, translation, posts }), {
     headers: { "content-type": "application/json" },
   });
 };

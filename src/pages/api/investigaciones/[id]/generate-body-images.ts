@@ -110,8 +110,12 @@ export async function runGenerateBodyImages(id: number): Promise<{ ok: boolean; 
       `no numbers, no digits, no charts, no diagrams, no data visualization, no logos, no recognizable people. ` +
       `Clean professional editorial illustration style, warm amber and deep orange color palette, cinematic lighting. ` +
       `Reminder: the image must contain zero writing or numerals of any kind.`;
-    const r2Key = await generateInvestigacionImage(prompt);
-    return r2Key ? { afterBlockIndex: ins.afterBlockIndex, r2Key, float: (i % 2 === 0 ? "left" : "right") as const } : null;
+    const r = await generateInvestigacionImage(prompt);
+    // `"error" in r` y no `!r`: con la forma nueva el fallo es un objeto, que es truthy, así que
+    // la comprobación vieja habría guardado el objeto de error como si fuera la clave de R2.
+    return "key" in r
+      ? { afterBlockIndex: ins.afterBlockIndex, r2Key: r.key, float: (i % 2 === 0 ? "left" : "right") as const }
+      : null;
   });
   const generated = results.filter((r): r is { afterBlockIndex: number; r2Key: string; float: "left" | "right" } => r !== null);
 

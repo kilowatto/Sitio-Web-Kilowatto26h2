@@ -178,21 +178,51 @@ const BRIEFS: Record<string, Brief> = {
   },
 };
 
-export const POST: APIRoute = async ({ request, params }) => {
-  const url = new URL(request.url);
-  const token = url.searchParams.get("token");
-  if (token !== env.ADMIN_TOKEN && token !== env.SCRATCH_TOKEN) {
-    return new Response("unauthorized", { status: 401 });
-  }
-
-  const id = Number(params.id);
+/**
+ * El trabajo, como función normal.
+ *
+ * Antes solo existía dentro del handler HTTP, así que approve.ts tenía que fabricar una petición
+ * falsa para llamarlo -- y el handler lee el token de `request.url`, no del `url` que se le pase,
+ * de modo que esa petición inventada siempre daba 401 y la columna se publicaba sin portada. El
+ * patrón correcto es el que ya usan runGeneratePosts, runReindex y runNarrate: una función que
+ * hace el trabajo, y un handler delgado que autentica y la llama.
+ */
+export async function runGenerateColumnImages(id: number) {
   const row = await env.DB.prepare("SELECT * FROM columns WHERE id = ?").bind(id).first<any>();
-  if (!row) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+  if (!row) return { error: "not found" as const };
 
-  const brief = BRIEFS[row.slug];
-  if (!brief) {
-    return new Response(JSON.stringify({ error: `no image brief defined for slug "${row.slug}"` }), { status: 400 });
-  }
+  // Brief automático cuando no hay uno escrito a mano.
+  //
+  // BRIEFS es un objeto indexado por slug, así que TODA columna nueva se quedaba sin portada:
+  // este endpoint devolvía 400 y nadie lo veía, porque approve.ts ni siquiera lo llamaba. Las
+  // cuatro columnas de diciembre se publicaron sin imagen por esto.
+  //
+  // El brief a mano sigue ganando donde existe -- elegir el momento visual más fuerte de una
+  // pieza es un juicio editorial y el automático no lo reemplaza. Pero una portada derivada del
+  // título y la bajada es mejor que ninguna, y la segunda imagen se resuelve sola: si la columna
+  // tiene datos en column_charts, es su gráfica; si no, una ilustración del tema.
+  const auto: Brief = {
+    cover:
+      `Editorial illustration for an opinion column titled "${row.title}". ` +
+      `${row.subtitle ? `The piece argues: ${row.subtitle}. ` : ""}` +
+      `Conceptual, not literal. Warm amber and deep orange palette, clean professional editorial ` +
+      `illustration style, generous negative space, no text, no letters, no numbers.`,
+    second: (await env.DB.prepare(`SELECT COUNT(*) AS n FROM column_charts WHERE column_id = ?`)
+      .bind(id)
+      .first<{ n: number }>()
+      .then((r) => (r?.n ?? 0) > 0)
+      .catch(() => false))
+      ? { type: "infographic" }
+      : {
+          type: "illustration",
+          prompt:
+            `Editorial illustration illustrating a secondary idea from the column "${row.title}". ` +
+            `Different composition and subject from the cover. Same warm amber and deep orange ` +
+            `palette, clean professional editorial illustration style, no text.`,
+        },
+  };
+
+  const brief = BRIEFS[row.slug] ?? auto;
 
   const [coverKey, secondResult] = await Promise.all([
     generateRecraftImage(brief.cover, { style: "digital_illustration", negativePrompt: NEGATIVE_PROMPT }),
@@ -210,8 +240,17 @@ export const POST: APIRoute = async ({ request, params }) => {
     .bind(coverKey, secondResult.illustrationKey, secondResult.infographicKey, id)
     .run();
 
-  return new Response(
-    JSON.stringify({ ok: true, coverKey, infographicKey: secondResult.infographicKey, illustrationKey: secondResult.illustrationKey }),
-    { headers: { "content-type": "application/json" } }
-  );
+  return { ok: true as const, coverKey, infographicKey: secondResult.infographicKey, illustrationKey: secondResult.illustrationKey };
+}
+
+export const POST: APIRoute = async ({ request, params }) => {
+  const token = new URL(request.url).searchParams.get("token");
+  if (token !== env.ADMIN_TOKEN && token !== env.SCRATCH_TOKEN) {
+    return new Response("unauthorized", { status: 401 });
+  }
+  const result = await runGenerateColumnImages(Number(params.id));
+  return new Response(JSON.stringify(result), {
+    status: "error" in result ? 404 : 200,
+    headers: { "content-type": "application/json" },
+  });
 };

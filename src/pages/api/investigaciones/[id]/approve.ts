@@ -1,4 +1,5 @@
 import type { APIRoute } from "astro";
+import { sendAlert } from "../../../../lib/alerts";
 import { env } from "cloudflare:workers";
 import { runGeneratePosts } from "./generate-posts";
 import { runGenerateBodyImages } from "./generate-body-images";
@@ -53,6 +54,17 @@ export const POST: APIRoute = async ({ params, request }) => {
     const imagesResult = await ensureInvestigacionImages(env, Number(id));
     coverGenerated = imagesResult.coverGenerated;
     chartsImaged = imagesResult.chartsGenerated;
+    // Una pieza publicada sin portada es un problema visible para el lector y para quien la
+    // comparta, y hasta ahora se reportaba como un `false` mudo en la respuesta del endpoint:
+    // nadie lo leía. Si falta la portada, que llegue un correo.
+    if (imagesResult.errores?.length) {
+      imagesError = imagesResult.errores.join(" · ");
+      await sendAlert(
+        `Investigación ${id} se publicó con imágenes faltantes`,
+        `La pieza ya está en vivo pero le faltan imágenes.\n\n${imagesResult.errores.join("\n")}\n\n` +
+          `Se puede reintentar con POST /api/investigaciones/${id}/generate-cover`
+      ).catch(() => {});
+    }
   } catch (err: any) {
     imagesError = err?.message ?? "unknown error generating images";
   }

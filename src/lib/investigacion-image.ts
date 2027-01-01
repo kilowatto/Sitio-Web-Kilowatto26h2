@@ -3,11 +3,35 @@
 // Reuses the same Gemini call + R2 storage columns already builds on for Larry's
 // brand images, just under its own entry point.
 import { generateWithGemini, storeImageBytes } from "./brand-image";
+import { generateRecraftImage } from "./recraft-image";
 
-export async function generateInvestigacionImage(prompt: string): Promise<string | null> {
+/**
+ * Gemini primero, Recraft de respaldo.
+ *
+ * Con un solo proveedor, una cuota agotada deja la pieza sin portada y sin aviso: eso le pasó a
+ * "Cien ataques al día", que se publicó sin imagen porque Gemini respondió 429 y el error se
+ * tragaba. Las columnas no lo sufrieron porque usan Recraft, que estaba sano -- o sea que los dos
+ * proveedores ya existían en la casa y nadie los había conectado entre sí.
+ *
+ * Devuelve la clave de R2, o el motivo del fallo para que quien llame pueda avisar en vez de
+ * devolver un `false` mudo.
+ */
+export async function generateInvestigacionImage(
+  prompt: string
+): Promise<{ key: string } | { error: string }> {
   const bytes = await generateWithGemini(prompt);
-  if (!bytes) return null;
-  return storeImageBytes(bytes, "image/png");
+  if (bytes) {
+    const key = await storeImageBytes(bytes, "image/png");
+    if (key) return { key };
+  }
+
+  const recraft = await generateRecraftImage(prompt, {
+    style: "digital_illustration",
+    negativePrompt: "text, letters, words, numbers, watermark, logo, signature, ugly, blurry",
+  }).catch(() => null);
+  if (recraft) return { key: recraft };
+
+  return { error: "ni Gemini ni Recraft pudieron generar la imagen" };
 }
 
 function defaultCoverPrompt(title: string, summary: string | null): string {
@@ -29,17 +53,20 @@ function defaultChartPrompt(title: string, description: string | null): string {
 export async function ensureInvestigacionImages(
   env: any,
   investigacionId: number
-): Promise<{ coverGenerated: boolean; chartsGenerated: number }> {
+): Promise<{ coverGenerated: boolean; chartsGenerated: number; errores: string[] }> {
   let coverGenerated = false;
+  const errores: string[] = [];
 
   const row = await env.DB.prepare("SELECT title, summary, cover_r2_key FROM investigaciones WHERE id = ?")
     .bind(investigacionId)
     .first<any>();
   if (row && !row.cover_r2_key) {
-    const r2Key = await generateInvestigacionImage(defaultCoverPrompt(row.title, row.summary));
-    if (r2Key) {
-      await env.DB.prepare("UPDATE investigaciones SET cover_r2_key = ? WHERE id = ?").bind(r2Key, investigacionId).run();
+    const r = await generateInvestigacionImage(defaultCoverPrompt(row.title, row.summary));
+    if ("key" in r) {
+      await env.DB.prepare("UPDATE investigaciones SET cover_r2_key = ? WHERE id = ?").bind(r.key, investigacionId).run();
       coverGenerated = true;
+    } else {
+      errores.push(`portada: ${r.error}`);
     }
   }
 
@@ -51,12 +78,14 @@ export async function ensureInvestigacionImages(
 
   let chartsGenerated = 0;
   for (const chart of chartsRes.results ?? []) {
-    const r2Key = await generateInvestigacionImage(defaultChartPrompt(chart.title, chart.description));
-    if (r2Key) {
-      await env.DB.prepare("UPDATE investigacion_charts SET image_r2_key = ? WHERE id = ?").bind(r2Key, chart.id).run();
+    const r = await generateInvestigacionImage(defaultChartPrompt(chart.title, chart.description));
+    if ("key" in r) {
+      await env.DB.prepare("UPDATE investigacion_charts SET image_r2_key = ? WHERE id = ?").bind(r.key, chart.id).run();
       chartsGenerated++;
+    } else if (errores.length < 3) {
+      errores.push(`gráfica ${chart.id}: ${r.error}`);
     }
   }
 
-  return { coverGenerated, chartsGenerated };
+  return { coverGenerated, chartsGenerated, errores };
 }

@@ -24,8 +24,11 @@ export const POST: APIRoute = async ({ params, request }) => {
     body.prompt ||
     `Editorial illustration for a deep investigative tech/business piece titled "${row.title}". ${row.summary?.slice(0, 300) ?? ""} Conceptual metaphor, no text, no letters, no numbers, no logos, no recognizable people, clean professional editorial illustration style, warm amber and deep orange color palette, sense of investigation and uncovering hidden truth, cinematic lighting.`;
 
-  const r2Key = await generateInvestigacionImage(prompt);
-  if (!r2Key) return new Response(JSON.stringify({ error: "image generation failed" }), { status: 502 });
+  const r = await generateInvestigacionImage(prompt);
+  // Devuelve el motivo, no un nulo: "image generation failed" no distingue una cuota agotada de
+  // una llave mal puesta, y esa diferencia es justo la que decide si reintentar o llamar a alguien.
+  if ("error" in r) return new Response(JSON.stringify({ error: r.error }), { status: 502 });
+  const r2Key = r.key;
 
   await env.DB.prepare("UPDATE investigaciones SET cover_r2_key = ? WHERE id = ?").bind(r2Key, id).run();
 
